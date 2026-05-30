@@ -1431,6 +1431,58 @@ fn spawn_mic_error_handler(app_handle: AppHandle, error_rx: flume::Receiver<Stre
     });
 }
 
+const MIC_STALL_RECOVERY_INTERVAL: Duration = Duration::from_secs(2);
+
+// macOS CoreAudio can leave a running input stream silent without ever firing
+// cpal's error callback (e.g. after sleep/wake or a default-device change), so
+// the error-driven `spawn_mic_error_handler` recovery never triggers and the
+// preview meter freezes until the user toggles the mic off and on again. This
+// watchdog notices when samples stop arriving for a selected, idle microphone
+// and rebuilds the stream the same way that manual toggle would.
+fn spawn_mic_stall_watchdog(app_handle: AppHandle, sample_count: Arc<AtomicU64>) {
+    tokio::spawn(async move {
+        let state = app_handle.state::<ArcLock<App>>();
+        let state = state.inner().clone();
+
+        let mut interval = tokio::time::interval(MIC_STALL_RECOVERY_INTERVAL);
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+
+        let mut last_count = sample_count.load(Ordering::Relaxed);
+
+        loop {
+            interval.tick().await;
+
+            if app_is_exiting(&app_handle) {
+                break;
+            }
+
+            let current = sample_count.load(Ordering::Relaxed);
+            if current != last_count {
+                last_count = current;
+                continue;
+            }
+
+            let should_recover = {
+                let app = state.read().await;
+                app.selected_mic_label.is_some() && !app.is_recording_active_or_pending()
+            };
+
+            if should_recover {
+                let mut app = state.write().await;
+                if app_is_exiting(&app_handle) {
+                    break;
+                }
+                match app.ensure_selected_mic_ready().await {
+                    Ok(()) => info!("Recovered stalled microphone stream"),
+                    Err(err) => warn!("Failed to recover stalled microphone stream: {err}"),
+                }
+            }
+
+            last_count = sample_count.load(Ordering::Relaxed);
+        }
+    });
+}
+
 fn spawn_device_watchers(app_handle: AppHandle) {
     spawn_microphone_watcher(app_handle.clone());
     spawn_camera_watcher(app_handle);
@@ -4327,6 +4379,7 @@ pub async fn run(recording_logging_handle: LoggingHandle, logs_dir: PathBuf) {
     let _ = camera_feed.ask(feeds::camera::AddSender(camera_tx)).await;
 
     let (mic_error_tx, mic_error_rx) = flume::bounded(1);
+    let mic_sample_count = Arc::new(AtomicU64::new(0));
 
     let mic_feed = {
         let mic_feed = MicrophoneFeed::spawn(MicrophoneFeed::new(mic_error_tx));
@@ -4645,7 +4698,8 @@ pub async fn run(recording_logging_handle: LoggingHandle, logs_dir: PathBuf) {
                 }
             });
 
-            audio_meter::spawn_event_emitter(app.clone(), mic_samples_rx);
+            audio_meter::spawn_event_emitter(app.clone(), mic_samples_rx, mic_sample_count.clone());
+            spawn_mic_stall_watchdog(app.clone(), mic_sample_count);
 
             if let Err(err) = tray::create_tray(&app) {
                 error!("Failed to create tray: {err}");

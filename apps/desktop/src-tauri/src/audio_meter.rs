@@ -4,6 +4,7 @@ use keyed_priority_queue::KeyedPriorityQueue;
 use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
 use std::collections::VecDeque;
+use std::sync::{Arc, atomic::AtomicU64};
 use std::time::Duration;
 use tauri::AppHandle;
 use tauri_specta::Event;
@@ -18,10 +19,13 @@ pub struct AudioInputLevelChange(f64);
 pub fn spawn_event_emitter(
     app_handle: AppHandle,
     audio_input_rx: flume::Receiver<MicrophoneSamples>,
+    sample_count: Arc<AtomicU64>,
 ) {
     let mut time_window = VolumeMeter::new(0.2);
     tokio::spawn(async move {
         while let Ok(samples) = audio_input_rx.recv_async().await {
+            sample_count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+
             let floats = samples_to_f64(&samples);
 
             let db = db_fs(floats);
